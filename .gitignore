@@ -1,6 +1,7 @@
 # Local telemetry data can contain machine-specific information.
 runs/
 system/
+.worktrees/
 *.local
 __pycache__/
 .pytest_cache/
