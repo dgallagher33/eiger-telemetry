@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Read-only preflight for a reproducible Eiger kernel experiment."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import pathlib
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+SCHEMA_VERSION = "kernel-preflight-v1"
+LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+REQUIRED_BUILD_TOOLS = ("make", "gcc", "bc", "bison", "flex", "pahole")
+OPTIONAL_BUILD_TOOLS = ("clang", "ccache")
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def command_output(args: list[str], cwd: pathlib.Path) -> str | None:
+    try:
+        result = subprocess.run(args, cwd=cwd, text=True, capture_output=True, check=False)
+    except OSError:
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def git_identity(source: pathlib.Path) -> dict[str, Any]:
+    revision = command_output(["git", "rev-parse", "HEAD"], source)
+    if revision is None:
+        return {"repository": False, "revision": "NA", "dirty": "NA"}
+    dirty = command_output(["git", "status", "--porcelain"], source)
+    return {"repository": True, "revision": revision, "dirty": bool(dirty)}
+
+
+def collect_tools(search_path: str) -> dict[str, dict[str, Any]]:
+    original_path = os.environ.get("PATH")
+    os.environ["PATH"] = search_path
+    try:
+        entries: dict[str, dict[str, Any]] = {}
+        for name in REQUIRED_BUILD_TOOLS + OPTIONAL_BUILD_TOOLS:
+            found = shutil.which(name)
+            entries[name] = {
+                "required": name in REQUIRED_BUILD_TOOLS,
+                "available": found is not None,
+                "path": found or "NA",
+            }
+        return entries
+    finally:
+        if original_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = original_path
+
+
+def atomic_json_write(path: pathlib.Path, document: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temp_path = pathlib.Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(document, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        temp_path.replace(path)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", required=True, type=pathlib.Path, help="kernel source directory")
+    parser.add_argument("--config", required=True, type=pathlib.Path, help="exact kernel .config to build")
+    parser.add_argument("--output", required=True, type=pathlib.Path, help="preflight JSON output path")
+    parser.add_argument("--baseline-label", required=True)
+    parser.add_argument("--candidate-label", required=True)
+    parser.add_argument("--strict", action="store_true", help="fail when a required build tool is missing")
+    parser.add_argument("--tool-path", default=os.environ.get("PATH", ""), help="PATH to use for tool discovery")
+    return parser.parse_args()
+
+
+def validate(args: argparse.Namespace) -> list[str]:
+    errors: list[str] = []
+    for name, value in (("baseline label", args.baseline_label), ("candidate label", args.candidate_label)):
+        if not LABEL_RE.fullmatch(value):
+            errors.append(f"invalid label for {name}: {value!r}")
+    if not args.source.is_dir():
+        errors.append(f"source directory does not exist: {args.source}")
+    elif not (args.source / "Makefile").is_file():
+        errors.append(f"kernel source Makefile is missing: {args.source / 'Makefile'}")
+    if not args.config.is_file():
+        errors.append(f"kernel config does not exist: {args.config}")
+    return errors
+
+
+def main() -> int:
+    args = parse_args()
+    errors = validate(args)
+    if errors:
+        print("\n".join(errors), file=sys.stderr)
+        return 2
+
+    tools = collect_tools(args.tool_path)
+    missing_required = sorted(name for name, detail in tools.items() if detail["required"] and not detail["available"])
+    stat = os.statvfs(args.output.parent if args.output.parent.exists() else pathlib.Path.cwd())
+    free_bytes = stat.f_bavail * stat.f_frsize
+    warnings: list[str] = []
+    failures: list[str] = []
+    if missing_required:
+        if args.strict:
+            failures.append("missing_required_build_tools")
+        else:
+            warnings.append("missing_required_build_tools")
+    if free_bytes < 25 * 1024**3:
+        warnings.append("less_than_25_gib_free_at_output_filesystem")
+
+    document: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "status": "failed" if failures else "passed",
+        "failures": failures,
+        "warnings": warnings,
+        "created_utc": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "experiment": {
+            "baseline_label": args.baseline_label,
+            "candidate_label": args.candidate_label,
+            "strict": args.strict,
+        },
+        "source": {
+            "path": str(args.source.resolve()),
+            "makefile_present": True,
+            "config_path": str(args.config.resolve()),
+            "config_sha256": sha256_file(args.config),
+            "git": git_identity(args.source),
+        },
+        "build_tools": tools,
+        "storage": {"output_path": str(args.output.resolve()), "free_bytes": free_bytes},
+        "host": {"hostname": platform.node(), "kernel": platform.release(), "machine": platform.machine()},
+    }
+    atomic_json_write(args.output, document)
+    if failures:
+        print(f"preflight failed; artifact written to {args.output}", file=sys.stderr)
+        return 1
+    print(args.output)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
