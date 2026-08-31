@@ -2,6 +2,7 @@
 runs/
 system/
 .worktrees/
+experiments/
 *.local
 __pycache__/
 .pytest_cache/

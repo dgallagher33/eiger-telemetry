@@ -12,6 +12,8 @@ Build a repeatable, read-only telemetry and benchmark harness for the Surface Bo
 - Suspend tests must be operator-gated until explicitly approved.
 - Do not collect secrets or unrelated personal data.
 - Preserve raw artifacts; reports must be reproducible from them.
+- Kernel workflow tools must not install packages, sign UKIs, edit Limine, set a boot default, or boot a candidate without explicit human approval.
+- Preserve the known-good `linux-surface` package and boot entry while testing separately named `linux-eiger` candidates.
 
 ## Workflow
 
